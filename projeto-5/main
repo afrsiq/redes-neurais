@@ -1,0 +1,247 @@
+import os, time, struct
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import tensorflow as tf
+from tensorflow.keras import layers, models, callbacks, optimizers
+from sklearn.metrics import confusion_matrix, ConfusionMatrixDisplay, classification_report
+from scipy.stats import binomtest
+import kagglehub
+from sklearn.metrics import precision_recall_fscore_support
+
+SEED = 42
+EPOCHS = 20
+OUT = "resultados"
+os.makedirs(OUT, exist_ok=True)
+tf.keras.utils.set_random_seed(SEED)
+
+for g in tf.config.list_physical_devices("GPU"):
+    tf.config.experimental.set_memory_growth(g, True)
+print("GPUs:", tf.config.list_physical_devices("GPU"))
+
+path = kagglehub.dataset_download("hojjatk/mnist-dataset")
+print("Path to dataset files:", path)
+
+
+def find_file(root, key):
+    """Procura o arquivo IDX (os nomes variam: '.idx3-ubyte' ou '-idx3-ubyte')."""
+    for d, _, files in os.walk(root):
+        for fn in files:
+            if fn.replace(".", "-").startswith(key):
+                return os.path.join(d, fn)
+    raise FileNotFoundError(key)
+
+
+def read_idx(fp):
+    with open(fp, "rb") as f:
+        magic, = struct.unpack(">I", f.read(4))
+        ndim = magic & 0xFF
+        shape = struct.unpack(">" + "I" * ndim, f.read(4 * ndim))
+        return np.frombuffer(f.read(), dtype=np.uint8).reshape(shape)
+
+
+x_all = read_idx(find_file(path, "train-images-idx3-ubyte"))
+y_all = read_idx(find_file(path, "train-labels-idx1-ubyte"))
+x_te = read_idx(find_file(path, "t10k-images-idx3-ubyte"))
+y_te = read_idx(find_file(path, "t10k-labels-idx1-ubyte"))
+
+
+def prep(x):
+    # normaliza e faz padding 28x28 -> 32x32
+    x = x.astype("float32") / 255.0
+    x = np.pad(x, ((0, 0), (2, 2), (2, 2)))
+    return x[..., None]
+
+
+rng = np.random.default_rng(SEED)
+idx = rng.permutation(len(x_all))
+tr_idx, va_idx = idx[:40_000], idx[40_000:50_000]   # 40k treino / 10k validação
+
+data = dict(
+    x_train=prep(x_all[tr_idx]), y_train=y_all[tr_idx],
+    x_val=prep(x_all[va_idx]),   y_val=y_all[va_idx],
+    x_test=prep(x_te),           y_test=y_te,             # 10k teste (oficial)
+)
+print({k: v.shape for k, v in data.items()})
+
+CNN_CONFIGS = {
+    "CNN1_1conv":      dict(filters=[32],          convs=1, kernel=3, dense=64,  dropout=0.0,  bn=False, gap=False, lr=1e-3, batch=128),
+    "CNN2_2conv":      dict(filters=[32, 64],      convs=1, kernel=3, dense=128, dropout=0.25, bn=False, gap=False, lr=1e-3, batch=128),
+    "CNN3_3conv":      dict(filters=[32, 64, 128], convs=1, kernel=3, dense=128, dropout=0.3,  bn=False, gap=False, lr=1e-3, batch=128),
+    "CNN4_kernel5":    dict(filters=[32, 64],      convs=1, kernel=5, dense=128, dropout=0.3,  bn=False, gap=False, lr=1e-3, batch=128),
+    "CNN5_BN_leve":    dict(filters=[16, 32],      convs=1, kernel=3, dense=64,  dropout=0.2,  bn=True,  gap=False, lr=1e-3, batch=128),
+    "CNN6_VGGlike":    dict(filters=[32, 64],      convs=2, kernel=3, dense=256, dropout=0.4,  bn=True,  gap=False, lr=1e-3, batch=128),
+    "CNN7_GAP":        dict(filters=[32, 64, 128], convs=1, kernel=3, dense=0,   dropout=0.3,  bn=True,  gap=True,  lr=1e-3, batch=128),
+    "CNN8_2conv_lr_b": dict(filters=[32, 64],      convs=1, kernel=3, dense=128, dropout=0.25, bn=False, gap=False, lr=3e-4, batch=64),
+}
+
+MLP_CONFIGS = {
+    "MLP_pequena": dict(units=[128],      dropout=0.0, lr=1e-3, batch=128),
+    "MLP_grande":  dict(units=[512, 256], dropout=0.2, lr=1e-3, batch=128),
+}
+
+
+def build_cnn(cfg, name):
+    inp = layers.Input((32, 32, 1))
+    x = inp
+    for f in cfg["filters"]:
+        for _ in range(cfg["convs"]):
+            x = layers.Conv2D(f, cfg["kernel"], padding="same", use_bias=not cfg["bn"])(x)
+            if cfg["bn"]:
+                x = layers.BatchNormalization()(x)
+            x = layers.Activation("relu")(x)
+        x = layers.MaxPooling2D()(x)
+    x = layers.GlobalAveragePooling2D()(x) if cfg["gap"] else layers.Flatten()(x)
+    x = layers.Dropout(cfg["dropout"])(x)
+    if cfg["dense"]:
+        x = layers.Dense(cfg["dense"], activation="relu")(x)
+        x = layers.Dropout(cfg["dropout"])(x)
+    out = layers.Dense(10, activation="softmax")(x)
+    return models.Model(inp, out, name=name)
+
+
+def build_mlp(cfg, name):
+    inp = layers.Input((32, 32, 1))
+    x = layers.Flatten()(inp)
+    for u in cfg["units"]:
+        x = layers.Dense(u, activation="relu")(x)
+        x = layers.Dropout(cfg["dropout"])(x)
+    out = layers.Dense(10, activation="softmax")(x)
+    return models.Model(inp, out, name=name)
+
+    class TestLogger(callbacks.Callback):
+    def __init__(self, x, y):
+        super().__init__()
+        self.x, self.y, self.loss, self.acc = x, y, [], []
+
+    def on_epoch_end(self, epoch, logs=None):
+        l, a = self.model.evaluate(self.x, self.y, batch_size=1024, verbose=0)
+        self.loss.append(l); self.acc.append(a)
+
+
+def train_and_eval(model, cfg):
+    model.compile(optimizer=optimizers.Adam(cfg["lr"]),
+                  loss="sparse_categorical_crossentropy", metrics=["accuracy"])
+    tl = TestLogger(data["x_test"], data["y_test"])
+    cbs = [
+        callbacks.EarlyStopping(monitor="val_accuracy", mode="max", patience=4, restore_best_weights=True),
+        callbacks.ReduceLROnPlateau(monitor="val_loss", factor=0.5, patience=2),
+        tl,
+    ]
+    t0 = time.time()
+    h = model.fit(data["x_train"], data["y_train"],
+                  validation_data=(data["x_val"], data["y_val"]),
+                  epochs=EPOCHS, batch_size=cfg["batch"], callbacks=cbs, verbose=2)
+    elapsed = time.time() - t0
+    hist = dict(h.history, test_loss=tl.loss, test_accuracy=tl.acc)
+    _, val_acc = model.evaluate(data["x_val"], data["y_val"], batch_size=1024, verbose=0)
+    test_loss, test_acc = model.evaluate(data["x_test"], data["y_test"], batch_size=1024, verbose=0)
+    y_pred = model.predict(data["x_test"], batch_size=1024, verbose=0).argmax(1)
+    prec, rec, f1, _ = precision_recall_fscore_support(data["y_test"], y_pred, average="macro")
+    return dict(name=model.name, model=model, cfg=cfg, params=model.count_params(),
+                val_acc=val_acc, test_acc=test_acc, test_loss=test_loss,
+                precision=prec, recall=rec, f1=f1, train_time=elapsed,
+                epochs=len(hist["loss"]), hist=hist, y_pred=y_pred)
+
+
+results = {}
+for name, cfg in CNN_CONFIGS.items():
+    print(f"\n===== {name} =====")
+    tf.keras.backend.clear_session()
+    r = train_and_eval(build_cnn(cfg, name), cfg)
+    r["type"] = "CNN"; results[name] = r
+
+for name, cfg in MLP_CONFIGS.items():
+    print(f"\n===== {name} =====")
+    tf.keras.backend.clear_session()
+    r = train_and_eval(build_mlp(cfg, name), cfg)
+    r["type"] = "MLP"; results[name] = r
+
+    table = pd.DataFrame([{
+    "modelo": r["name"], "tipo": r["type"], "parâmetros": r["params"],
+    "épocas": r["epochs"], "tempo_s": round(r["train_time"], 1),
+    "acc_treino": r["hist"]["accuracy"][int(np.argmax(r["hist"]["val_accuracy"]))],
+    "acc_val": r["val_acc"], "acc_teste": r["test_acc"],
+    "erro_teste": 1 - r["test_acc"], "loss_teste": r["test_loss"],
+    "precision": r["precision"], "recall": r["recall"], "f1": r["f1"],
+} for r in results.values()]).sort_values(["acc_val", "parâmetros"], ascending=[False, True])
+print(table.to_string(index=False, float_format=lambda v: f"{v:.4f}"))
+table.to_csv(f"{OUT}/tabela_resultados.csv", index=False)
+
+def plot_curves(r):
+    h = r["hist"]
+    ep = np.arange(1, len(h["loss"]) + 1)
+    fig, ax = plt.subplots(1, 2, figsize=(11, 3.8))
+    ax[0].plot(ep, h["loss"], label="treino"); ax[0].plot(ep, h["val_loss"], label="validação")
+    ax[0].plot(ep, h["test_loss"], label="teste", ls="--")
+    ax[0].set(title=f"{r['name']} – loss", xlabel="época"); ax[0].legend()
+    ax[1].plot(ep, h["accuracy"], label="treino"); ax[1].plot(ep, h["val_accuracy"], label="validação")
+    ax[1].plot(ep, h["test_accuracy"], label="teste", ls="--")
+    ax[1].set(title=f"{r['name']} – acurácia ({r['params']:,} params)", xlabel="época"); ax[1].legend()
+    ax[1].set_ylim(min(0.95, min(h["accuracy"] + h["val_accuracy"])), 1.0)
+    plt.tight_layout()
+    plt.savefig(f"{OUT}/curvas_{r['name']}.png", dpi=130)
+    plt.show()
+
+
+for r in results.values():
+    plot_curves(r)
+
+# visão geral: acurácia de validação de todos os modelos
+plt.figure(figsize=(9, 5))
+for r in results.values():
+    plt.plot(r["hist"]["val_accuracy"], label=r["name"], ls="--" if r["type"] == "MLP" else "-")
+plt.ylim(0.95, 1.0); plt.xlabel("época"); plt.ylabel("acc validação"); plt.legend(fontsize=8)
+plt.title("Acurácia de validação – todos os modelos")
+plt.tight_layout(); plt.savefig(f"{OUT}/curvas_val_todos.png", dpi=130); plt.show()
+
+cnns = sorted([r for r in results.values() if r["type"] == "CNN"],
+              key=lambda r: (-r["val_acc"], r["params"]))
+best1, best2 = cnns[0], cnns[1]
+print(f"Top-1: {best1['name']} | Top-2: {best2['name']}")
+
+y_true = data["y_test"]
+fig, ax = plt.subplots(1, 2, figsize=(13, 5.5))
+for a, r in zip(ax, (best1, best2)):
+    cm = confusion_matrix(y_true, r["y_pred"])
+    ConfusionMatrixDisplay(cm, display_labels=range(10)).plot(ax=a, cmap="Blues", colorbar=False)
+    a.set_title(f"{r['name']} – acc teste = {r['test_acc']:.4f}")
+plt.tight_layout(); plt.savefig(f"{OUT}/matrizes_confusao_top2.png", dpi=130); plt.show()
+
+for r in (best1, best2):
+    print(f"\n--- {r['name']} ---")
+    print(classification_report(y_true, r["y_pred"], digits=4))
+
+
+def compare(a, b):
+    """Comparação estatística entre dois classificadores no mesmo conjunto de teste."""
+    ca, cb = a["y_pred"] == y_true, b["y_pred"] == y_true
+    n01 = int(np.sum(ca & ~cb))     # só A acerta
+    n10 = int(np.sum(~ca & cb))     # só B acerta
+    p = binomtest(n01, n01 + n10, 0.5).pvalue if (n01 + n10) else 1.0   # McNemar exato
+    print(f"\n### {a['name']} vs {b['name']}")
+    print(f"acc teste: {a['test_acc']:.4f} vs {b['test_acc']:.4f} (dif = {a['test_acc']-b['test_acc']:+.4f})")
+    print(f"parâmetros: {a['params']:,} vs {b['params']:,} (razão {a['params']/b['params']:.2f}x)")
+    print(f"tempo de treino: {a['train_time']:.0f}s vs {b['train_time']:.0f}s")
+    print(f"discordâncias: só {a['name']} acerta = {n01} | só {b['name']} acerta = {n10}")
+    print(f"McNemar (exato) p-valor = {p:.4f} -> "
+          f"{'diferença significativa (5%)' if p < 0.05 else 'sem diferença estatisticamente significativa (5%)'}")
+    pa = [np.mean(a["y_pred"][y_true == d] == d) for d in range(10)]
+    pb = [np.mean(b["y_pred"][y_true == d] == d) for d in range(10)]
+    print(pd.DataFrame({"dígito": range(10), a["name"]: pa, b["name"]: pb,
+                        "dif": np.array(pa) - np.array(pb)}).round(4).to_string(index=False))
+
+
+compare(best1, best2)
+
+best_mlp = max((r for r in results.values() if r["type"] == "MLP"), key=lambda r: r["val_acc"])
+compare(best1, best_mlp)
+
+fig, ax = plt.subplots(figsize=(7, 4.5))
+for r in results.values():
+    ax.scatter(r["params"], r["test_acc"], s=70, marker="s" if r["type"] == "MLP" else "o",
+               c="tab:red" if r["type"] == "MLP" else "tab:blue")
+    ax.annotate(r["name"], (r["params"], r["test_acc"]), fontsize=7, xytext=(4, 4), textcoords="offset points")
+ax.set_xscale("log"); ax.set_xlabel("nº de parâmetros (log)"); ax.set_ylabel("acurácia no teste")
+ax.set_title("Acurácia × parâmetros (azul = CNN, vermelho = MLP)")
+plt.tight_layout(); plt.savefig(f"{OUT}/acc_vs_parametros.png", dpi=130); plt.show()
